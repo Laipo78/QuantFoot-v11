@@ -1,0 +1,14 @@
+cache/
+*.meta
+learning/
+logs/
+__pycache__/
+*.py[cod]
+.env
+.venv/
+venv/
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+.streamlit/secrets.toml
