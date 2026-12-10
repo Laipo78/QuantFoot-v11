@@ -1,15 +1,12 @@
 """
-QuantFoot v11 — Moteur agentique (CS221 : BN, Learning, Games, Logic, MDP, LLM, Society)
-Sous-agents : DataAgent, ModelAgent, DecisionAgent, LLMAgent orchestrés par QuantFootAgent.
-Dépendances : requests uniquement (Poisson pur Python, OpenRouter via HTTP).
-Nom de fichier attendu : quantfoot.py (ou quantfoot_v11.py, l'import de app.py est tolérant).
+QuantFoot v13 — Implémentation FIDÈLE CS221.
+BN: naive Bayes latent + élimination de variables.
+Learning: EM sur CPT avec variable latente + Laplace.
+MDP: value iteration. Logic: CNF + résolution + réfutation.
+Games: expectimax (utilité log) + maximin. Society: trace + audit équité.
+Dépendances: requests uniquement.
 """
-import os
-import json
-import time
-import math
-import hashlib
-import requests
+import os, json, time, math, hashlib, itertools, requests
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 from dataclasses import dataclass, field
@@ -20,335 +17,539 @@ CACHE_DIR = BASE_DIR / "cache"; CACHE_DIR.mkdir(exist_ok=True)
 LEARN_DIR = BASE_DIR / "learning"; LEARN_DIR.mkdir(exist_ok=True)
 LOG_DIR = BASE_DIR / "logs"; LOG_DIR.mkdir(exist_ok=True)
 
-TTL_EMPTY = 60       # réponse vide = incertitude temporaire
-TTL_NORMAL = 3600    # données match
-TTL_LONG = 86400     # bilans saison stables
+TTL_EMPTY, TTL_NORMAL, TTL_LONG = 60, 3600, 86400
+LEARNING_MIN_SAMPLES = 5
+
+# Niveaux de la variable latente Strength (différence de force home-away)
+S_LEVELS = [-2, -1, 0, 1, 2]
+OUTCOMES = ["1", "N", "2"]
 
 
 # ═══════════════════════════════════════════════════════════════
-# CS221 SOCIETY — Traçabilité complète de chaque décision
+# SOCIETY — Traçabilité
 # ═══════════════════════════════════════════════════════════════
-
 @dataclass
 class TraceLog:
     timestamp: str = field(default_factory=lambda: datetime.now().isoformat())
-    agent: str = ""
-    action: str = ""
+    agent: str = ""; action: str = ""
     data: Dict = field(default_factory=dict)
-    confidence: float = 0.0
-    reasoning: str = ""
-
-    def to_dict(self) -> Dict:
+    confidence: float = 0.0; reasoning: str = ""
+    def to_dict(self):
         return {"timestamp": self.timestamp, "agent": self.agent, "action": self.action,
                 "data": self.data, "confidence": self.confidence, "reasoning": self.reasoning}
 
-
 class TraceManager:
-    def __init__(self):
-        self.traces: List[TraceLog] = []
-
+    def __init__(self): self.traces = []
     def log(self, agent, action, data=None, confidence=0.0, reasoning=""):
-        self.traces.append(TraceLog(agent=agent, action=action, data=data or {},
-                                    confidence=confidence, reasoning=reasoning))
+        self.traces.append(TraceLog(agent, action, data or {}, confidence, reasoning))
         self.traces = self.traces[-500:]
-
-    def last(self, n=25):
-        return [t.to_dict() for t in self.traces[-n:]]
-
+    def last(self, n=25): return [t.to_dict() for t in self.traces[-n:]]
     def save(self, filename=None):
         filename = filename or f"trace_{datetime.now():%Y%m%d_%H%M%S}.json"
         p = LOG_DIR / filename
-        p.write_text(json.dumps([t.to_dict() for t in self.traces], indent=2,
-                                ensure_ascii=False), encoding="utf-8")
+        p.write_text(json.dumps([t.to_dict() for t in self.traces], indent=2, ensure_ascii=False), encoding="utf-8")
         return p
-
-    def clear(self):
-        self.traces.clear()
+    def clear(self): self.traces.clear()
 
 
 # ═══════════════════════════════════════════════════════════════
-# CS221 MDP + AUTOMATIQUE — Contrôleur de récupération & régulation
+# CS221 MDP — Value iteration réelle
+# États: (quota_bucket 0..2, cache_fresh 0/1). Actions: cache/fetch/skip
 # ═══════════════════════════════════════════════════════════════
+class MDPSolver:
+    ACTIONS = ["serve_cache", "fetch", "skip"]
+    GAMMA = 0.9
+    P_FETCH_OK = 0.9
 
-@dataclass
-class MDPState:
-    cache_valid: bool = False
-    api_available: bool = True
-    quota_remaining: int = 7500
+    def __init__(self):
+        self.states = [(q, c) for q in (0, 1, 2) for c in (0, 1)]
+        self.V = {s: 0.0 for s in self.states}
+        self.policy = {}
+        self._value_iteration(iterations=60)
 
+    def _reward(self, s, a):
+        q, c = s
+        if a == "serve_cache":
+            return 8.0 if c else 2.0          # frais vs périmé
+        if a == "fetch":
+            return 10.0 * self.P_FETCH_OK - 1.0 * (1 - self.P_FETCH_OK) - (0.5 if q == 0 else 0.1)
+        return -3.0                            # skip = donnée manquante
 
-class MDPPolicy:
-    """Politique greedy sur reward : cache=10 > api=8 > fallback=5 > skip=0."""
-    REWARDS = {"use_cache": 10.0, "fetch_api": 8.0, "use_fallback": 5.0, "skip": 0.0}
+    def _transition(self, s, a):
+        """Retourne [(prob, next_state)]."""
+        q, c = s
+        if a == "serve_cache":
+            return [(1.0, (q, c))]
+        if a == "skip":
+            return [(1.0, (q, c))]
+        # fetch: succès -> cache fresh + quota -1 bucket; échec -> cache stale
+        nq = max(0, q - 1) if q > 0 else 0
+        return [(self.P_FETCH_OK, (nq, 1)), (1 - self.P_FETCH_OK, (q, 0))]
 
-    def optimal(self, s: MDPState) -> str:
-        if s.cache_valid:
-            return "use_cache"
-        if s.api_available and s.quota_remaining > 10:
-            return "fetch_api"
-        return "skip"
+    def _value_iteration(self, iterations):
+        for _ in range(iterations):
+            newV = {}
+            for s in self.states:
+                best, besta = -1e18, self.ACTIONS[0]
+                for a in self.ACTIONS:
+                    if a == "serve_cache" and s[1] == 0:
+                        val = self._reward(s, a) + self.GAMMA * self.V[s]
+                    else:
+                        val = self._reward(s, a) + self.GAMMA * sum(p * self.V[ns] for p, ns in self._transition(s, a))
+                    if val > best: best, besta = val, a
+                newV[s] = best
+                self.policy[s] = besta
+            if max(abs(newV[s] - self.V[s]) for s in self.states) < 1e-6:
+                self.V = newV; break
+            self.V = newV
+
+    def decide(self, quota_remaining, cache_fresh):
+        q = 0 if quota_remaining < 500 else (1 if quota_remaining < 3000 else 2)
+        s = (q, 1 if cache_fresh else 0)
+        return s, self.policy.get(s, "fetch"), round(self.V.get(s, 0.0), 3)
 
 
 # ═══════════════════════════════════════════════════════════════
-# CS221 LOGIC — Garde-fous formels (vérifications déductives)
+# CS221 LOGIC — Propositionnel CNF + résolution + réfutation
 # ═══════════════════════════════════════════════════════════════
+class PropLogic:
+    """Littéral: ('pos',name)|('neg',name). Clause: tuple de littéraux. KB: liste de clauses."""
 
-class LogicGuard:
     @staticmethod
-    def probabilities_sum_to_one(probs, tol_pct=2.0):
-        total = sum(probs.get(k, 0.0) for k in ("1", "N", "2"))
-        if abs(total - 100.0) > tol_pct:
-            return False, f"Somme 1N2 = {total:.2f}% (attendu ~100%)"
-        return True, "OK"
+    def lit(s):
+        return ("neg", s[1:]) if s.startswith("~") else ("pos", s)
 
     @staticmethod
-    def value_bet_coherent(model_prob_pct, odd):
-        if odd <= 1.0:
-            return False, "Cote <= 1 invalide"
-        if model_prob_pct <= 100.0 / odd:
-            return False, f"Modèle {model_prob_pct:.1f}% <= implicite {100.0/odd:.1f}%"
-        return True, "OK"
+    def negate(l):
+        return ("neg", l[1]) if l[0] == "pos" else ("pos", l[1])
+
+    @classmethod
+    def clause(cls, *lits):
+        return tuple(cls.lit(x) for x in lits)
 
     @staticmethod
-    def stake_within_bankroll(stake, bankroll):
-        if bankroll <= 0:
-            return False, "Bankroll nulle"
-        if stake < 0 or stake > bankroll:
-            return False, f"Mise {stake} hors [0, {bankroll}]"
-        return True, "OK"
+    def resolve(c1, c2):
+        for l in c1:
+            n = PropLogic.negate(l)
+            if n in c2:
+                res = tuple(sorted(set(c1) | set(c2) - {l, n}))
+                res = tuple(x for x in res if x != l and x != n)
+                return res
+        return None
 
-    @staticmethod
-    def bookmaker_margin(odds):
-        """Non-arbitrage : somme des probabilités implicites > 1 ⇒ marge > 0."""
-        if not odds or not all(k in odds for k in ("1", "N", "2")):
-            return None
-        s = sum(1.0 / odds[k] for k in ("1", "N", "2"))
-        return round((s - 1.0) * 100.0, 2)
+    @classmethod
+    def entails(cls, kb, query_lits):
+        """Preuve par réfutation: KB ∧ ¬query ⊢ ⊥ ?"""
+        clauses = list(kb) + [tuple([cls.negate(cls.lit(q))]) for q in query_lits]
+        seen = set(clauses)
+        frontier = list(clauses)
+        for _ in range(400):
+            new = []
+            for a, b in itertools.combinations(frontier, 2):
+                r = cls.resolve(a, b)
+                if r is not None:
+                    if len(r) == 0:
+                        return True, "réfutation: clause vide dérivée"
+                    if r not in seen:
+                        seen.add(r); new.append(r)
+            if not new:
+                return False, "saturation: pas de contradiction"
+            frontier = new
+        return False, "borne atteinte"
+
+    @classmethod
+    def is_consistent(cls, kb, facts):
+        ok, msg = cls.entails(kb, ["~__dummy__"])
+        clauses = list(kb) + [tuple([cls.lit(f)]) for f in facts]
+        # contradiction si on dérive la clause vide depuis KB∪faits
+        seen = set(clauses); frontier = list(clauses)
+        for _ in range(400):
+            new = []
+            for a, b in itertools.combinations(frontier, 2):
+                r = cls.resolve(a, b)
+                if r is not None:
+                    if len(r) == 0: return False, "KB ∪ faits incohérents"
+                    if r not in seen: seen.add(r); new.append(r)
+            if not new: return True, "KB ∪ faits cohérents"
+            frontier = new
+        return True, "borne atteinte (cohérent par défaut)"
+
+DOMAIN_KB = [
+    PropLogic.clause("~value_bet", "ev_pos"),
+    PropLogic.clause("~ev_pos", "prob_gt_implied"),
+    PropLogic.clause("~stake_pos", "value_bet"),
+    PropLogic.clause("~bankroll_zero", "~stake_pos"),
+    PropLogic.clause("~coherent_probs", "~value_bet"),
+]
 
 
 # ═══════════════════════════════════════════════════════════════
-# DATA AGENT — Sous-agent données (cache + MDP + retry régulé)
+# CS221 BN — Naive Bayes latent + élimination de variables
 # ═══════════════════════════════════════════════════════════════
+class BayesianNetwork:
+    """Variable latente Strength S∈{-2..2}. Capteurs= sources. CPT apprises par EM."""
 
+    def __init__(self, cpts=None):
+        c = cpts or {}
+        self.prior = c.get("prior", {s: 1.0 / len(S_LEVELS) for s in S_LEVELS})
+        self.sensor_cpt = c.get("sensor", {})   # {src: {S: {sig: p}}}
+        self.outcome_cpt = c.get("outcome", self._default_outcome_cpt())
+        self.reliability = c.get("reliability", {"poisson": .7, "profile": .55, "h2h": .5, "injuries": .6})
+
+    @staticmethod
+    def _default_outcome_cpt():
+        t = {-2: (.12, .22, .66), -1: (.25, .27, .48), 0: (.35, .30, .35),
+             1: (.48, .27, .25), 2: (.66, .22, .12)}
+        return {s: dict(zip(OUTCOMES, t[s])) for s in S_LEVELS}
+
+    def _sensor_cpt_for(self, src):
+        if src in self.sensor_cpt:
+            return self.sensor_cpt[src]
+        r = self.reliability.get(src, 0.5)
+        cpt = {}
+        for s in S_LEVELS:
+            target = max(-1, min(1, s))
+            d = {target: r}
+            others = [x for x in (-1, 0, 1) if x != target]
+            for o in others: d[o] = (1 - r) / len(others)
+            cpt[s] = d
+        return cpt
+
+    def infer(self, signals):
+        """Élimination de variables: P(S|e) ∝ P(S)ΠP(sig|S); P(out|e)=Σ_S P(out|S)P(S|e)."""
+        post = {}
+        for s in S_LEVELS:
+            p = self.prior[s]
+            for src, sig in signals.items():
+                if sig is None: continue
+                p *= self._sensor_cpt_for(src)[s].get(sig, 1e-6)
+            post[s] = p
+        z = sum(post.values()) or 1.0
+        post = {s: post[s] / z for s in S_LEVELS}
+        out = {o: 0.0 for o in OUTCOMES}
+        for s in S_LEVELS:
+            for o in OUTCOMES:
+                out[o] += self.outcome_cpt[s][o] * post[s]
+        return {s: round(post[s], 4) for s in S_LEVELS}, {o: round(out[o] * 100, 2) for o in OUTCOMES}
+
+
+# ═══════════════════════════════════════════════════════════════
+# CS221 LEARNING — EM sur CPT (variable latente) + Laplace
+# ═══════════════════════════════════════════════════════════════
+class LearningModule:
+    LAPLACE = 0.5
+
+    def __init__(self):
+        self.pred_file = LEARN_DIR / "predictions.json"
+        self.cpt_file = LEARN_DIR / "cpts.json"
+
+    def _load(self):
+        if not self.pred_file.exists(): return []
+        try: return json.loads(self.pred_file.read_text(encoding="utf-8"))
+        except Exception: return []
+
+    def _save(self, p): self.pred_file.write_text(json.dumps(p, indent=2, ensure_ascii=False), encoding="utf-8")
+
+    def record_prediction(self, fixture_id, signals, outcome_probs):
+        p = self._load()
+        p.append({"fixture_id": fixture_id, "timestamp": datetime.now().isoformat(),
+                  "signals": signals, "outcome_probs": outcome_probs, "actual": None})
+        self._save(p[-500:])
+
+    def mark_result(self, fixture_id, actual):
+        p = self._load()
+        for x in p:
+            if x["fixture_id"] == fixture_id and x.get("actual") is None:
+                x["actual"] = actual; self._save(p); return True
+        return False
+
+    def pending(self): return [x for x in self._load() if x.get("actual") is None]
+    def count_completed(self): return len([x for x in self._load() if x.get("actual")])
+
+    def fit_em(self, iterations=8):
+        """EM: E-step posterior P(S|signals,actual); M-step comptages attendus + Laplace."""
+        samples = [x for x in self._load() if x.get("actual")]
+        if len(samples) < LEARNING_MIN_SAMPLES:
+            return None, len(samples)
+        bn = BayesianNetwork(self.load_cpts())
+        for _ in range(iterations):
+            cnt_prior = {s: self.LAPLACE for s in S_LEVELS}
+            cnt_sensor = {src: {s: {g: self.LAPLACE for g in (-1, 0, 1)} for s in S_LEVELS}
+                          for src in bn.reliability}
+            cnt_out = {s: {o: self.LAPLACE for o in OUTCOMES} for s in S_LEVELS}
+            for x in samples:
+                sig = x.get("signals", {}); act = x.get("actual")
+                # E-step
+                post = {}
+                for s in S_LEVELS:
+                    p = bn.prior[s] * bn.outcome_cpt[s].get(act, 1e-6)
+                    for src, g in sig.items():
+                        if g is None: continue
+                        p *= bn._sensor_cpt_for(src)[s].get(g, 1e-6)
+                    post[s] = p
+                z = sum(post.values()) or 1.0
+                post = {s: post[s] / z for s in S_LEVELS}
+                # M-step (comptages attendus)
+                for s in S_LEVELS:
+                    w = post[s]
+                    cnt_prior[s] += w
+                    cnt_out[s][act] += w
+                    for src, g in sig.items():
+                        if g is None or src not in cnt_sensor: continue
+                        cnt_sensor[src][s][g] += w
+            # Normaliser -> nouvelles CPT
+            tot = sum(cnt_prior.values())
+            bn.prior = {s: cnt_prior[s] / tot for s in S_LEVELS}
+            for src in cnt_sensor:
+                bn.sensor_cpt[src] = {s: {g: cnt_sensor[src][s][g] / sum(cnt_sensor[src][s].values())
+                                          for g in (-1, 0, 1)} for s in S_LEVELS}
+                bn.reliability[src] = round(sum(bn.sensor_cpt[src][s][max(-1, min(1, s))] for s in S_LEVELS) / len(S_LEVELS), 3)
+            for s in S_LEVELS:
+                tot = sum(cnt_out[s].values())
+                bn.outcome_cpt[s] = {o: cnt_out[s][o] / tot for o in OUTCOMES}
+        self.save_cpts(bn)
+        return bn, len(samples)
+
+    def save_cpts(self, bn):
+        self.cpt_file.write_text(json.dumps({"prior": bn.prior, "sensor": bn.sensor_cpt,
+                                             "outcome": bn.outcome_cpt, "reliability": bn.reliability},
+                                            indent=2), encoding="utf-8")
+
+    def load_cpts(self):
+        if self.cpt_file.exists():
+            try: return json.loads(self.cpt_file.read_text())
+            except Exception: pass
+        return {}
+
+
+# ═══════════════════════════════════════════════════════════════
+# CS221 GAMES — Expectimax (utilité log) + maximin
+# ═══════════════════════════════════════════════════════════════
+class ExpectimaxDecision:
+    FRACTIONS = [0.0, 0.25, 0.5, 1.0]
+
+    @staticmethod
+    def _util(bankroll_after):
+        return math.log(max(bankroll_after, 1.0))
+
+    def evaluate(self, probs, odd, market, bankroll, kelly_full):
+        table = []
+        for f in self.FRACTIONS:
+            stake = round(kelly_full * f, 2)
+            eu, worst = 0.0, None
+            for o in OUTCOMES:
+                p = probs.get(o, 0) / 100.0
+                gain = stake * (odd - 1) if o == market else -stake
+                after = bankroll + gain
+                eu += p * self._util(after)
+                worst = after if worst is None else min(worst, after)
+            table.append({"fraction": f, "stake": stake,
+                          "expectimax": round(eu, 5), "maximin": round(worst, 2)})
+        best_eu = max(table, key=lambda r: r["expectimax"])
+        best_mm = max(table, key=lambda r: r["maximin"])
+        return table, best_eu, best_mm
+
+
+# ═══════════════════════════════════════════════════════════════
+# SOCIETY — Audit d'équité (calibration par groupe)
+# ═══════════════════════════════════════════════════════════════
+class FairnessAudit:
+    THRESHOLD = 0.15
+
+    def audit(self, samples):
+        done = [x for x in samples if x.get("actual") and x.get("outcome_probs")]
+        fav_ok = fav_n = und_ok = und_n = 0
+        for x in done:
+            probs = x["outcome_probs"]
+            top = max(probs, key=probs.get)
+            correct = 1 if top == x["actual"] else 0
+            if probs[top] >= 50:
+                fav_n += 1; fav_ok += correct
+            else:
+                und_n += 1; und_ok += correct
+        acc_f = fav_ok / fav_n if fav_n else None
+        acc_u = und_ok / und_n if und_n else None
+        gap = round(abs(acc_f - acc_u), 3) if acc_f is not None and acc_u is not None else None
+        alert = gap is not None and gap > self.THRESHOLD and fav_n >= 10 and und_n >= 10
+        return {"n_favori": fav_n, "acc_favori": acc_f, "n_outsider": und_n,
+                "acc_outsider": acc_u, "gap": gap, "alerte_biais": alert}
+
+
+# ═══════════════════════════════════════════════════════════════
+# DATA AGENT (inchangé v12, piloté par MDPSolver)
+# ═══════════════════════════════════════════════════════════════
 class DataAgent:
     BASE_URL = "https://v3.football.api-sports.io"
 
-    def __init__(self, api_key, trace):
-        self.api_key = api_key
-        self.trace = trace
+    def __init__(self, api_key, trace, mdp):
+        self.api_key = api_key; self.trace = trace; self.mdp = mdp
         self.session = requests.Session()
         self.session.headers.update({"x-apisports-key": api_key})
-        self.quota_remaining = 7500
-        self.quota_total = 7500
-        self.last_errors: List[str] = []
-        self.mdp = MDPPolicy()
+        self.quota_remaining = 7500; self.quota_total = 7500
+        self.last_errors = []
 
-    def _push_error(self, msg):
-        self.last_errors.append(msg[:100])
-        self.last_errors = self.last_errors[-10:]
+    def _push_error(self, m):
+        self.last_errors.append(m[:100]); self.last_errors = self.last_errors[-10:]
 
-    def _cache_key(self, endpoint, params):
-        return hashlib.md5(f"{endpoint}:{json.dumps(params, sort_keys=True)}".encode()).hexdigest()
+    def _cache_key(self, ep, pr): return hashlib.md5(f"{ep}:{json.dumps(pr, sort_keys=True)}".encode()).hexdigest()
 
-    def _load_cache(self, key):
-        cf, mf = CACHE_DIR / f"{key}.json", CACHE_DIR / f"{key}.meta"
-        if not cf.exists() or not mf.exists():
-            return None
+    def _load_cache(self, k):
+        cf, mf = CACHE_DIR / f"{k}.json", CACHE_DIR / f"{k}.meta"
+        if not cf.exists() or not mf.exists(): return None
         try:
             meta = json.loads(mf.read_text())
-            if time.time() - meta.get("timestamp", 0) > meta.get("ttl", 0):
-                return None
+            if time.time() - meta.get("timestamp", 0) > meta.get("ttl", 0): return None
             return json.loads(cf.read_text(encoding="utf-8"))
-        except Exception:
-            return None
+        except Exception: return None
 
-    def _save_cache(self, key, data, ttl):
+    def _save_cache(self, k, d, ttl):
         try:
-            (CACHE_DIR / f"{key}.json").write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
-            (CACHE_DIR / f"{key}.meta").write_text(json.dumps({"timestamp": time.time(), "ttl": ttl}))
-        except Exception as e:
-            self._push_error(f"cache_save: {e}")
+            (CACHE_DIR / f"{k}.json").write_text(json.dumps(d, ensure_ascii=False), encoding="utf-8")
+            (CACHE_DIR / f"{k}.meta").write_text(json.dumps({"timestamp": time.time(), "ttl": ttl}))
+        except Exception as e: self._push_error(f"cache_save: {e}")
 
     def purge_cache(self):
         n = 0
         for f in list(CACHE_DIR.glob("*.json")) + list(CACHE_DIR.glob("*.meta")):
-            try:
-                f.unlink(); n += 1
-            except Exception:
-                pass
+            try: f.unlink(); n += 1
+            except Exception: pass
         return n
 
     def status(self):
-        """/status n'est pas décompté du quota : test de santé de la clé."""
-        data, stt = self._request("status", {}, ttl=300)
-        if not data or stt.startswith("error"):
-            return False, {"error": stt}
-        r = data.get("response", {}) or {}
+        d, st = self._request("status", {}, ttl=300)
+        if not d or st.startswith("error"): return False, {"error": st}
+        r = d.get("response", {}) or {}
         sub, req = r.get("subscription", {}) or {}, r.get("requests", {}) or {}
         return True, {"plan": sub.get("plan"), "active": sub.get("active"),
                       "used": req.get("current"), "limit_day": req.get("limit_day")}
 
     def _request(self, endpoint, params=None, ttl=TTL_NORMAL):
-        """MDP + retry avec backoff exponentiel (régulation sur 429/5xx)."""
         params = params or {}
         key = self._cache_key(endpoint, params)
         cached = self._load_cache(key)
-        action = self.mdp.optimal(MDPState(cache_valid=cached is not None,
-                                           api_available=bool(self.api_key),
-                                           quota_remaining=self.quota_remaining))
-        if action == "use_cache":
-            self.trace.log("DataAgent", endpoint, {"action": "cache"}, 1.0, "Cache valide (reward 10)")
+        state, action, val = self.mdp.decide(self.quota_remaining, cached is not None)
+        self.trace.log("DataAgent", f"mdp:{endpoint}", {"state": state, "action": action, "V": val},
+                       1.0, f"π*(s)={action} (value iteration)")
+        if action == "serve_cache" and cached is not None:
             return cached, "cache"
-        if action == "skip":
-            self.trace.log("DataAgent", endpoint, {"action": "skip"}, 0.0, "Quota/clé indisponible")
+        if action == "skip" and cached is None:
             return None, "error:skip"
-
         resp = None
         for attempt in range(3):
             try:
                 resp = self.session.get(f"{self.BASE_URL}/{endpoint}", params=params, timeout=15)
                 if resp.status_code in (429, 500, 502, 503, 504):
-                    time.sleep(2 ** attempt)
-                    continue
+                    time.sleep(2 ** attempt); continue
                 break
             except Exception as e:
                 if attempt == 2:
-                    self._push_error(f"{endpoint}: {e}")
-                    return None, f"error:{e}"
+                    self._push_error(f"{endpoint}: {e}"); return None, f"error:{e}"
                 time.sleep(2 ** attempt)
-
         try:
             if "x-ratelimit-requests-remaining" in resp.headers:
                 self.quota_remaining = int(resp.headers["x-ratelimit-requests-remaining"])
             if "x-ratelimit-requests-limit" in resp.headers:
                 self.quota_total = int(resp.headers["x-ratelimit-requests-limit"])
             if resp.status_code >= 400:
-                self._push_error(f"{endpoint}: HTTP {resp.status_code}")
-                return None, f"error:HTTP{resp.status_code}"
+                self._push_error(f"{endpoint}: HTTP {resp.status_code}"); return None, f"error:HTTP{resp.status_code}"
             data = resp.json()
             if data.get("errors"):
-                self._push_error(f"{endpoint}: {str(data['errors'])[:60]}")
-                return None, "error:api"
+                self._push_error(f"{endpoint}: {str(data['errors'])[:60]}"); return None, "error:api"
             response = data.get("response")
             empty = response is None or (isinstance(response, (list, dict)) and len(response) == 0)
             self._save_cache(key, data, TTL_EMPTY if empty else ttl)
-            self.trace.log("DataAgent", endpoint, {"action": "api", "empty": empty},
-                           0.5 if empty else 1.0, "Appel API (reward 8)")
             return data, "empty" if empty else "success"
         except Exception as e:
-            self._push_error(f"{endpoint}: {e}")
-            return None, f"error:{e}"
+            self._push_error(f"{endpoint}: {e}"); return None, f"error:{e}"
 
-    # ── Endpoints métier ──
-    def get_fixtures(self, **params):
-        data, _ = self._request("fixtures", params)
-        return (data or {}).get("response", []) or []
+    def get_fixtures(self, **p):
+        d, _ = self._request("fixtures", p); return (d or {}).get("response", []) or []
 
-    def get_fixture_statistics(self, fixture_id):
-        """SEULE source de possession / tirs cadrés / corners dans l'API."""
-        data, status = self._request("fixtures/statistics", {"fixture": fixture_id})
-        if not data or status == "empty":
-            return {}
+    def get_fixture_statistics(self, fid):
+        d, st = self._request("fixtures/statistics", {"fixture": fid})
+        if not d or st == "empty": return {}
         out = {}
-        for ts in data.get("response", []) or []:
+        for ts in d.get("response", []) or []:
             tid = (ts.get("team") or {}).get("id")
-            if not tid:
-                continue
-            stats = {}
-            for s in ts.get("statistics", []) or []:
-                name, val = s.get("type"), s.get("value")
-                if name and val is not None:
-                    if isinstance(val, str) and "%" in val:
-                        try:
-                            val = float(val.replace("%", ""))
-                        except ValueError:
-                            pass
-                    stats[name] = val
-            out[tid] = stats
+            if not tid: continue
+            s = {}
+            for x in ts.get("statistics", []) or []:
+                n, v = x.get("type"), x.get("value")
+                if n and v is not None:
+                    if isinstance(v, str) and "%" in v:
+                        try: v = float(v.replace("%", ""))
+                        except ValueError: pass
+                    s[n] = v
+            out[tid] = s
         return out
 
-    def get_team_season_statistics(self, team_id, league_id, season):
+    def get_team_season_statistics(self, tid, lid, season):
         for s in (season, season - 1, season + 1):
-            data, status = self._request("teams/statistics",
-                                         {"team": team_id, "league": league_id, "season": s},
-                                         ttl=TTL_LONG)
-            if not data or status == "empty":
-                continue
-            r = data.get("response")
-            if not isinstance(r, dict):
-                continue
+            d, st = self._request("teams/statistics", {"team": tid, "league": lid, "season": s}, ttl=TTL_LONG)
+            if not d or st == "empty": continue
+            r = d.get("response")
+            if not isinstance(r, dict): continue
             fx = r.get("fixtures", {}) or {}
-            if (fx.get("played") or {}).get("total", 0) < 1:
-                continue
+            if (fx.get("played") or {}).get("total", 0) < 1: continue
             g = r.get("goals", {}) or {}
-            return {
-                "matches_played": fx["played"]["total"],
-                "wins": (fx.get("wins") or {}).get("total", 0),
-                "draws": (fx.get("draws") or {}).get("total", 0),
-                "losses": (fx.get("loses") or {}).get("total", 0),
-                "goals_for_avg": float((g.get("for") or {}).get("average", {}).get("total", 0) or 0),
-                "goals_against_avg": float((g.get("against") or {}).get("average", {}).get("total", 0) or 0),
-                "form": r.get("form", ""),
-                "clean_sheets": (fx.get("clean_sheet") or {}).get("total", 0),
-                "failed_to_score": (fx.get("failed_to_score") or {}).get("total", 0),
-                "season_used": s,
-            }
+            return {"matches_played": fx["played"]["total"],
+                    "wins": (fx.get("wins") or {}).get("total", 0),
+                    "draws": (fx.get("draws") or {}).get("total", 0),
+                    "losses": (fx.get("loses") or {}).get("total", 0),
+                    "goals_for_avg": float((g.get("for") or {}).get("average", {}).get("total", 0) or 0),
+                    "goals_against_avg": float((g.get("against") or {}).get("average", {}).get("total", 0) or 0),
+                    "form": r.get("form", ""),
+                    "clean_sheets": (fx.get("clean_sheet") or {}).get("total", 0),
+                    "failed_to_score": (fx.get("failed_to_score") or {}).get("total", 0),
+                    "season_used": s}
         return None
 
     def get_head_to_head(self, t1, t2, last=5):
-        data, _ = self._request("fixtures/headtohead", {"h2h": f"{t1}-{t2}", "last": last})
-        return (data or {}).get("response", []) or []
+        d, st = self._request("fixtures/headtohead", {"h2h": f"{t1}-{t2}", "last": last})
+        return ((d or {}).get("response", []) or []), st
 
-    def get_injuries(self, fixture_id):
-        data, _ = self._request("injuries", {"fixture": fixture_id})
-        return (data or {}).get("response", []) or []
+    def get_injuries(self, fid):
+        d, _ = self._request("injuries", {"fixture": fid}); return (d or {}).get("response", []) or []
 
-    def get_odds(self, fixture_id):
-        data, _ = self._request("odds", {"fixture": fixture_id})
-        return (data or {}).get("response", []) or []
+    def get_odds(self, fid):
+        d, _ = self._request("odds", {"fixture": fid}); return (d or {}).get("response", []) or []
 
-    def get_team_profile(self, team_id, n_matches=3):
-        fixtures = self.get_fixtures(team=team_id, status="FT", last=n_matches * 2)
-        finished = [f for f in fixtures
-                    if (f.get("fixture", {}).get("status", {}).get("short") == "FT")][:n_matches]
-        if not finished:
-            return None
-        all_stats = []
-        for fx in finished:
-            fid = (fx.get("fixture") or {}).get("id")
-            if fid:
-                ts = self.get_fixture_statistics(fid).get(team_id)
-                if ts:
-                    all_stats.append(ts)
-        if not all_stats:
-            return None
-
+    def get_team_profile(self, tid, n_matches=3, league_id=None):
+        p = {"team": tid, "status": "FT", "last": n_matches * 3}
+        if league_id: p["league"] = league_id
+        fx = self.get_fixtures(**p)
+        fin = [f for f in fx if (f.get("fixture", {}).get("status", {}).get("short") == "FT")][:n_matches * 2]
+        if not fin: return None
+        stats_list = []
+        for f in fin:
+            fid = (f.get("fixture") or {}).get("id")
+            if not fid: continue
+            ts = self.get_fixture_statistics(fid).get(tid)
+            if not ts: continue
+            poss, shots = ts.get("Ball Possession"), ts.get("Total Shots")
+            if poss is None or not any(isinstance(ts.get(k), (int, float)) for k in ("Total Shots", "Corner Kicks", "Fouls")):
+                continue
+            stats_list.append(ts)
+            if len(stats_list) >= n_matches: break
+        if len(stats_list) < 2: return None
         def avg(k):
-            vals = [s.get(k) for s in all_stats if isinstance(s.get(k), (int, float))]
-            return round(sum(vals) / len(vals), 1) if vals else None
-
-        return {"possession_avg": avg("Ball Possession"),
-                "shots_avg": avg("Total Shots"),
-                "shots_on_target_avg": avg("Shots on Goal"),
-                "corners_avg": avg("Corner Kicks"),
-                "fouls_avg": avg("Fouls"),
-                "yellow_cards_avg": avg("Yellow Cards"),
-                "n_matches_analyzed": len(all_stats)}
+            v = [s.get(k) for s in stats_list if isinstance(s.get(k), (int, float))]
+            return round(sum(v) / len(v), 1) if v else None
+        return {"possession_avg": avg("Ball Possession"), "shots_avg": avg("Total Shots"),
+                "shots_on_target_avg": avg("Shots on Goal"), "corners_avg": avg("Corner Kicks"),
+                "fouls_avg": avg("Fouls"), "yellow_cards_avg": avg("Yellow Cards"),
+                "n_matches_analyzed": len(stats_list)}
 
 
 # ═══════════════════════════════════════════════════════════════
-# POISSON pur Python (zéro dépendance lourde)
+# POISSON (capteur du BN)
 # ═══════════════════════════════════════════════════════════════
-
 def poisson_pmf(k, lam):
-    if lam <= 0:
-        return 1.0 if k == 0 else 0.0
+    if lam <= 0: return 1.0 if k == 0 else 0.0
     return (lam ** k) * math.exp(-lam) / math.factorial(k)
 
-
-def poisson_predict(h_att, a_def, a_att, h_def, home_adv=1.15, max_goals=7):
-    lh = max(0.1, h_att * a_def * home_adv)
-    la = max(0.1, a_att * h_def)
+def poisson_predict(ha, ad, aa, hd, home_adv=1.15, max_goals=7):
+    lh, la = max(0.1, ha * ad * home_adv), max(0.1, aa * hd)
     p1 = pn = p2 = pu = 0.0
     for i in range(max_goals + 1):
         for j in range(max_goals + 1):
@@ -358,395 +559,160 @@ def poisson_predict(h_att, a_def, a_att, h_def, home_adv=1.15, max_goals=7):
             else: p2 += p
             if i + j < 2.5: pu += p
     return {"1": round(p1 * 100, 2), "N": round(pn * 100, 2), "2": round(p2 * 100, 2),
-            "under25": round(pu * 100, 2), "over25": round((1 - pu) * 100, 2),
-            "lambda_home": round(lh, 2), "lambda_away": round(la, 2)}
+            "over25": round((1 - pu) * 100, 2), "lambda_home": round(lh, 2), "lambda_away": round(la, 2)}
+
+
+def discret_signal(d, thresh):
+    return 1 if d > thresh else (-1 if d < -thresh else 0)
 
 
 # ═══════════════════════════════════════════════════════════════
-# CS221 BN — Fusion bayésienne avec evidence weighting
+# LLM AGENT (inchangé v12)
 # ═══════════════════════════════════════════════════════════════
-
-DEFAULT_WEIGHTS = {"poisson": 0.40, "profile": 0.25, "h2h": 0.15, "injuries": 0.20}
-
-
-class BayesianNetwork:
-    def __init__(self, weights=None):
-        self.weights = dict(weights or DEFAULT_WEIGHTS)
-
-    def combine(self, sources, confidences=None):
-        confidences = confidences or {}
-        acc = {"1": 0.0, "N": 0.0, "2": 0.0}
-        wsum = 0.0
-        for name, probs in sources.items():
-            w = self.weights.get(name, 0.0) * float(confidences.get(name, 1.0))
-            if w <= 0 or not probs:
-                continue
-            for k in acc:
-                acc[k] += w * (probs.get(k, 0.0) / 100.0)
-            wsum += w
-        if wsum <= 0:
-            return {"1": 33.33, "N": 33.33, "2": 33.34}
-        out = {k: round(v / wsum * 100, 2) for k, v in acc.items()}
-        total = sum(out.values())
-        if abs(total - 100.0) > 0.5:
-            out = {k: round(v / total * 100, 2) for k, v in out.items()}
-        return out
-
-
-# ═══════════════════════════════════════════════════════════════
-# CS221 LEARNING — Boucle de rétroaction (log-loss par source)
-# ═══════════════════════════════════════════════════════════════
-
-class LearningModule:
-    def __init__(self):
-        self.pred_file = LEARN_DIR / "predictions.json"
-        self.weight_file = LEARN_DIR / "weights.json"
-
-    def _load(self):
-        if not self.pred_file.exists():
-            return []
-        try:
-            return json.loads(self.pred_file.read_text(encoding="utf-8"))
-        except Exception:
-            return []
-
-    def _save(self, preds):
-        self.pred_file.write_text(json.dumps(preds, indent=2, ensure_ascii=False), encoding="utf-8")
-
-    def record_prediction(self, fixture_id, combined, sources):
-        preds = self._load()
-        preds.append({"fixture_id": fixture_id, "timestamp": datetime.now().isoformat(),
-                      "combined": combined, "sources": sources, "actual": None})
-        self._save(preds[-500:])
-
-    def mark_result(self, fixture_id, actual):
-        preds = self._load()
-        for p in preds:
-            if p["fixture_id"] == fixture_id and p.get("actual") is None:
-                p["actual"] = actual
-                self._save(preds)
-                return True
-        return False
-
-    def pending(self):
-        return [p for p in self._load() if p.get("actual") is None]
-
-    def update_weights(self):
-        """Minimise log-loss par source ; poids ∝ vraisemblance, avec plancher (lissage)."""
-        completed = [p for p in self._load() if p.get("actual")]
-        if len(completed) < 10:
-            return dict(DEFAULT_WEIGHTS)
-        scores = {}
-        for name in DEFAULT_WEIGHTS:
-            lls = []
-            for p in completed:
-                probs = (p.get("sources") or {}).get(name)
-                if not probs:
-                    continue
-                p_act = min(max(probs.get(p["actual"], 0.0) / 100.0, 1e-3), 1 - 1e-3)
-                lls.append(-math.log(p_act))
-            if lls:
-                scores[name] = math.exp(-(sum(lls) / len(lls)))
-        if not scores or sum(scores.values()) <= 0:
-            return dict(DEFAULT_WEIGHTS)
-        floor = 0.05 * max(scores.values())
-        scores = {k: max(v, floor) for k, v in scores.items()}
-        total = sum(scores.values())
-        weights = {k: round(v / total, 4) for k, v in scores.items()}
-        self.weight_file.write_text(json.dumps(weights, indent=2))
-        return weights
-
-    def load_weights(self):
-        if self.weight_file.exists():
-            try:
-                return json.loads(self.weight_file.read_text())
-            except Exception:
-                pass
-        return dict(DEFAULT_WEIGHTS)
-
-
-# ═══════════════════════════════════════════════════════════════
-# MODEL AGENT — construit les sources puis fusionne (BN)
-# ═══════════════════════════════════════════════════════════════
-
-class ModelAgent:
-    def __init__(self, trace, weights):
-        self.trace = trace
-        self.bn = BayesianNetwork(weights)
-        self.logic = LogicGuard()
-
-    def analyze(self, fixture, data):
-        home_id = fixture["teams"]["home"]["id"]
-        away_id = fixture["teams"]["away"]["id"]
-        sources, confs = {}, {}
-
-        bh, ba = data.get("bilan_home"), data.get("bilan_away")
-        if bh and ba:
-            src = poisson_predict(max(bh["goals_for_avg"], 0.3), max(ba["goals_against_avg"], 0.3),
-                                  max(ba["goals_for_avg"], 0.3), max(bh["goals_against_avg"], 0.3))
-            sources["poisson"] = {k: src[k] for k in ("1", "N", "2")}
-            confs["poisson"] = 0.8
-            self.trace.log("ModelAgent", "poisson", src, 0.8,
-                           f"λ={src['lambda_home']}/{src['lambda_away']}")
-
-        ph, pa = data.get("profil_home"), data.get("profil_away")
-        if ph and pa and ph.get("possession_avg") is not None and pa.get("possession_avg") is not None:
-            d_poss = (ph["possession_avg"] - pa["possession_avg"]) / 100.0
-            eff_h = (ph.get("shots_on_target_avg") or 0) / max(ph.get("shots_avg") or 1, 1)
-            eff_a = (pa.get("shots_on_target_avg") or 0) / max(pa.get("shots_avg") or 1, 1)
-            d_eff = eff_h - eff_a
-            raw = {"1": 0.34 + 0.30 * d_poss + 0.10 * d_eff,
-                   "N": 0.30,
-                   "2": 0.34 - 0.30 * d_poss - 0.10 * d_eff}
-            raw = {k: max(v, 0.05) for k, v in raw.items()}
-            tot = sum(raw.values())
-            sources["profile"] = {k: round(v / tot * 100, 2) for k, v in raw.items()}
-            confs["profile"] = 0.6
-            self.trace.log("ModelAgent", "profile", sources["profile"], 0.6,
-                           f"Δposs={d_poss:+.2f}, Δefficacité={d_eff:+.2f}")
-
-        h2h = data.get("h2h") or []
-        if h2h:
-            w = {"1": 0, "N": 0, "2": 0}
-            for m in h2h:
-                g = m.get("goals") or {}
-                hg, ag = g.get("home") or 0, g.get("away") or 0
-                if (m.get("teams", {}).get("home", {}) or {}).get("id") == home_id:
-                    w["1" if hg > ag else "N" if hg == ag else "2"] += 1
-                else:
-                    w["2" if hg > ag else "N" if hg == ag else "1"] += 1
-            tot = sum(w.values()) or 1
-            sources["h2h"] = {k: round(v / tot * 100, 2) for k, v in w.items()}
-            confs["h2h"] = 0.7
-            self.trace.log("ModelAgent", "h2h", sources["h2h"], 0.7, f"{len(h2h)} confrontations")
-
-        inj = data.get("injuries") or []
-        if inj:
-            nh = sum(1 for i in inj if (i.get("team") or {}).get("id") == home_id)
-            na = sum(1 for i in inj if (i.get("team") or {}).get("id") == away_id)
-            pen_h, pen_a = min(0.20, nh * 0.05), min(0.20, na * 0.05)
-            raw = {"1": max(0.05, 0.34 - pen_h + pen_a), "N": 0.30,
-                   "2": max(0.05, 0.34 + pen_h - pen_a)}
-            tot = sum(raw.values())
-            sources["injuries"] = {k: round(v / tot * 100, 2) for k, v in raw.items()}
-            confs["injuries"] = 0.75
-            self.trace.log("ModelAgent", "injuries", sources["injuries"], 0.75,
-                           f"absents home={nh} away={na}")
-
-        combined = self.bn.combine(sources, confs)
-        ok, msg = self.logic.probabilities_sum_to_one(combined)
-        if not ok:
-            self.trace.log("ModelAgent", "logic_violation", {"msg": msg}, 0.0, "Garde-fou Logic déclenché")
-        confidence = 0.6 + 0.1 * min(len(sources), 4)
-        self.trace.log("ModelAgent", "bn_fusion",
-                       {"combined": combined, "n_sources": len(sources)}, confidence,
-                       f"Fusion de {len(sources)} sources, poids={self.bn.weights}")
-        return {"probabilities": combined, "sources": sources,
-                "poisson": sources.get("poisson"), "confidence": round(confidence, 2)}
-
-
-# ═══════════════════════════════════════════════════════════════
-# CS221 GAMES — EV, Kelly fractionnaire, contrôle d'exposition
-# ═══════════════════════════════════════════════════════════════
-
-class DecisionAgent:
-    def __init__(self, trace, kelly_fraction=0.25, max_stake_pct=5.0, max_exposure_pct=10.0):
-        self.trace = trace
-        self.logic = LogicGuard()
-        self.kelly_fraction = kelly_fraction
-        self.max_stake_pct = max_stake_pct
-        self.max_exposure_pct = max_exposure_pct
-
-    def expected_value(self, prob_pct, odd):
-        return (prob_pct / 100.0) * odd - 1.0
-
-    def kelly_stake(self, prob_pct, odd, bankroll):
-        b = odd - 1.0
-        p = prob_pct / 100.0
-        if b <= 0:
-            return 0.0
-        f = max(0.0, (b * p - (1 - p)) / b) * self.kelly_fraction
-        return round(min(bankroll * f, bankroll * self.max_stake_pct / 100.0), 2)
-
-    def evaluate(self, probs, odds, bankroll):
-        bets = []
-        for outcome in ("1", "N", "2"):
-            if outcome not in odds or outcome not in probs:
-                continue
-            odd, prob = odds[outcome], probs[outcome]
-            ev = self.expected_value(prob, odd)
-            ok, _ = self.logic.value_bet_coherent(prob, odd)
-            if ev > 0 and ok:
-                stake = self.kelly_stake(prob, odd, bankroll)
-                ok_s, _ = self.logic.stake_within_bankroll(stake, bankroll)
-                bets.append({"outcome": outcome, "model_prob": prob,
-                             "implied_prob": round(100.0 / odd, 2), "odd": odd,
-                             "edge": round(prob - 100.0 / odd, 2), "ev": round(ev, 4),
-                             "stake": stake if ok_s else 0.0,
-                             "recommendation": "💰 BET" if ev > 0.05 else "🤔 CONSIDER"})
-                self.trace.log("DecisionAgent", "value_bet",
-                               {"outcome": outcome, "ev": ev, "stake": stake}, 0.95,
-                               f"EV={ev:.3f}>0, Kelly fractionnaire")
-
-        # Contrôle d'exposition portfolio (risque agrégé)
-        total = sum(b["stake"] for b in bets)
-        cap = bankroll * self.max_exposure_pct / 100.0
-        if total > cap > 0:
-            scale = cap / total
-            for b in bets:
-                b["stake"] = round(b["stake"] * scale, 2)
-            total = cap
-            self.trace.log("DecisionAgent", "exposure_cap", {"cap": cap}, 0.9,
-                           "Exposition agrégée plafonnée")
-
-        return {"value_bets": bets, "bankroll": bankroll,
-                "margin": self.logic.bookmaker_margin(odds),
-                "total_exposure": round(total, 2)}
-
-
-# ═══════════════════════════════════════════════════════════════
-# CS221 LLM — Prompting adaptatif par architecture de modèle
-# ═══════════════════════════════════════════════════════════════
-
 class LLMAgent:
     BASE_URL = "https://openrouter.ai/api/v1/chat/completions"
-
+    KEY_URL = "https://openrouter.ai/api/v1/key"
     PROFILES = {
-        "openai": {"max_tokens": 900,
-                   "system": "Analyste quantitatif sportif. Règles : (1) n'invente aucune donnée ; "
-                             "(2) indique DONNÉES INSUFFISANTES si absent ; (3) Markdown structuré ; "
-                             "(4) concis, factuel, sans cliché sportif."},
-        "anthropic": {"max_tokens": 700,
-                      "system": "Analyste quantitatif. Consignes denses : zéro invention de donnée ; "
-                                "DONNÉES INSUFFISANTES si absent ; sortie Markdown hiérarchisée ; ton froid."},
-        "meta-llama": {"max_tokens": 600,
-                       "system": "Tu es un analyste quantitatif sportif. Étape 1 : liste les données fournies. "
-                                 "Étape 2 : analyse uniquement ces données. Étape 3 : conclus. "
-                                 "Si donnée absente : DONNÉES INSUFFISANTES. Markdown."},
-        "qwen": {"max_tokens": 700,
-                 "system": "Analyste quantitatif sportif rigoureux. N'utilise que les champs fournis. "
-                           "Signale toute donnée manquante par DONNÉES INSUFFISANTES. Markdown structuré."},
-        "mistral": {"max_tokens": 600,
-                    "system": "Analyste quantitatif. Données fournies uniquement. Markdown. Concis."},
+        "openai": {"max_tokens": 900, "system": "Analyste quantitatif sportif. (1) n'invente aucune donnée; (2) DONNÉES INSUFFISANTES si absent; (3) Markdown; (4) concis, factuel."},
+        "anthropic": {"max_tokens": 700, "system": "Analyste quantitatif. Consignes denses: zéro invention; DONNÉES INSUFFISANTES si absent; Markdown hiérarchisé; ton froid."},
+        "meta-llama": {"max_tokens": 600, "system": "Analyste quantitatif. Étape1 liste données; Étape2 analyse ces données; Étape3 conclus. Absent=DONNÉES INSUFFISANTES. Markdown."},
+        "qwen": {"max_tokens": 700, "system": "Analyste quantitatif rigoureux. Champs fournis uniquement. Manquant=DONNÉES INSUFFISANTES. Markdown structuré."},
+        "mistral": {"max_tokens": 600, "system": "Analyste quantitatif. Données fournies uniquement. Markdown. Concis."},
     }
     DEFAULT = PROFILES["openai"]
-    GUARD = ("GARDE-FOU NON NÉGOCIABLE : tu ne recommandes jamais une mise que le moteur refuse ; "
-             "tu n'inventes aucun chiffre ; tu n'annonces aucune performance.\n\n")
+    GUARD = ("GARDE-FOU NON NÉGOCIABLE: ne recommande jamais une mise que le moteur refuse; "
+             "n'invente aucun chiffre; n'annonce aucune performance.\n\n")
 
-    def __init__(self, api_key, model, trace):
-        self.api_key = api_key
-        self.model = model
-        self.trace = trace
+    def __init__(self, key, model, trace):
+        self.api_key = key; self.model = model; self.trace = trace
 
     def _profile(self):
-        for prefix, prof in self.PROFILES.items():
-            if self.model.startswith(prefix):
-                return prof
+        for p, prof in self.PROFILES.items():
+            if self.model.startswith(p): return prof
         return self.DEFAULT
 
+    def verify_key(self):
+        if not self.api_key: return False, "Aucune clé OpenRouter."
+        try:
+            r = requests.get(self.KEY_URL, headers={"Authorization": f"Bearer {self.api_key}"}, timeout=15)
+            if r.status_code == 401:
+                return False, "Clé REJETÉE (401): whitespace invisible, clé révoquée/compromise, ou régénérée. Régénérez-la."
+            if r.status_code == 403:
+                return False, "Clé interdite (403): restrictions IP/domaine."
+            r.raise_for_status()
+            d = r.json().get("data") or {}
+            return True, f"✅ Clé valide · label='{d.get('label')}' · usage=${float(d.get('usage', 0)):.4f} · limite={d.get('limit') or 'illimité'}"
+        except Exception as e:
+            return False, f"Erreur test: {str(e)[:80]}"
+
     def generate(self, info, analysis):
-        if not self.api_key:
-            return "⚠️ Clé OpenRouter absente : synthèse LLM désactivée."
+        if not self.api_key: return "⚠️ Clé OpenRouter absente: synthèse désactivée."
         prof = self._profile()
         user = self._build_user(info, analysis)
         try:
-            resp = requests.post(self.BASE_URL,
-                                 headers={"Authorization": f"Bearer {self.api_key}",
-                                          "Content-Type": "application/json"},
-                                 json={"model": self.model,
-                                       "messages": [{"role": "system", "content": self.GUARD + prof["system"]},
-                                                    {"role": "user", "content": user}],
-                                       "temperature": 0.2, "max_tokens": prof["max_tokens"]},
-                                 timeout=60)
-            resp.raise_for_status()
-            content = resp.json()["choices"][0]["message"]["content"]
-            self.trace.log("LLMAgent", "synthesis", {"model": self.model}, 1.0,
-                           f"Prompt adapté famille {self.model.split('/')[0]}")
-            return content
+            r = requests.post(self.BASE_URL,
+                              headers={"Authorization": f"Bearer {self.api_key}", "Content-Type": "application/json"},
+                              json={"model": self.model,
+                                    "messages": [{"role": "system", "content": self.GUARD + prof["system"]},
+                                                {"role": "user", "content": user}],
+                                    "temperature": 0.2, "max_tokens": prof["max_tokens"]}, timeout=60)
+            if r.status_code == 401:
+                return "⚠️ Clé OpenRouter rejetée (401). Cliquez '🔑 Tester clé OpenRouter' puis régénérez-la."
+            r.raise_for_status()
+            return r.json()["choices"][0]["message"]["content"]
         except Exception as e:
-            self.trace.log("LLMAgent", "synthesis_failed", {"error": str(e)[:80]}, 0.0, "Échec appel LLM")
-            return f"⚠️ Erreur LLM : {str(e)[:120]}"
+            return f"⚠️ Erreur LLM: {str(e)[:120]}"
 
-    def _build_user(self, info, analysis):
-        probs = analysis["model"]["probabilities"]
-        src = analysis["model"]["sources"]
-        dec = analysis["decision"]
+    def _build_user(self, info, an):
+        bn = an["bn"]; dec = an["decision"]
         lines = [f"# {info['home']} vs {info['away']} ({info['league']})",
-                 "", "## Probabilités fusionnées (BN)",
-                 f"- 1 : {probs['1']}% | N : {probs['N']}% | 2 : {probs['2']}%",
-                 "", "## Sources disponibles"]
-        for name in ("poisson", "profile", "h2h", "injuries"):
-            lines.append(f"- {'✅' if name in src else '❌'} {name}")
-        if dec.get("margin") is not None:
-            lines += ["", f"## Marge bookmaker : {dec['margin']}%"]
-        lines += ["", "## Value bets"]
-        if dec["value_bets"]:
-            for b in dec["value_bets"]:
-                lines.append(f"- {b['outcome']} cote {b['odd']} : EV={b['ev']}, mise={b['stake']}")
-        else:
-            lines.append("- aucun (EV ≤ 0)")
-        lines += ["", "Rédige une analyse qualitative en 3 phrases max, sans répéter les chiffres."]
+                 "", "## Posterior BN sur Strength (latent)",
+                 f"- {bn['posterior']}",
+                 f"- Probas outcome: {bn['outcome']}",
+                 f"- Signaux capteurs: {bn['signals']}",
+                 "", "## Decision expectimax",
+                 f"- marché={dec.get('market')} cote={dec.get('odd')} stake={dec.get('chosen', {}).get('stake')}",
+                 "", "Rédige 3 phrases max d'analyse qualitative, sans répéter les chiffres, en signalant toute incertitude."]
         return "\n".join(lines)
 
 
-# ═══════════════════════════════════════════════════════════════
-# Classification stylistique (heuristiques lisibles)
-# ═══════════════════════════════════════════════════════════════
-
 def classify_team_style(profile):
-    if not profile:
-        return "❓ Données insuffisantes"
+    if not profile: return "❓ Données insuffisantes"
     poss = profile.get("possession_avg") or 50
     shots = profile.get("shots_avg") or 10
     sot = profile.get("shots_on_target_avg") or 4
     corners = profile.get("corners_avg") or 5
     fouls = profile.get("fouls_avg") or 12
     ratio = sot / max(shots, 1)
-    if poss >= 55 and corners >= 6:
-        return "🎯 Dominateur (possession haute, pression constante)"
-    if poss <= 45 and ratio >= 0.35:
-        return "⚡ Contre-attaque (bloc bas, transitions rapides)"
-    if poss >= 55 and ratio < 0.30:
-        return "🔄 Stérile (possession sans efficacité)"
-    if fouls >= 14:
-        return "💪 Physique (jeu haché, fautes nombreuses)"
+    if poss >= 55 and corners >= 6: return "🎯 Dominateur"
+    if poss <= 45 and ratio >= 0.35: return "⚡ Contre-attaque"
+    if poss >= 55 and ratio < 0.30: return "🔄 Stérile"
+    if fouls >= 14: return "💪 Physique"
     return "⚖️ Équilibré"
 
 
 # ═══════════════════════════════════════════════════════════════
-# PARENT AGENT — Orchestration des 4 sous-agents
+# PARENT AGENT v13
 # ═══════════════════════════════════════════════════════════════
-
 class QuantFootAgent:
     def __init__(self, api_key, openrouter_key="", llm_model="openai/gpt-4o-mini"):
         self.trace = TraceManager()
+        self.mdp = MDPSolver()
         self.learning = LearningModule()
-        weights = self.learning.load_weights()
-        self.data_agent = DataAgent(api_key, self.trace)
-        self.model_agent = ModelAgent(self.trace, weights)
-        self.decision_agent = DecisionAgent(self.trace)
+        self.fairness = FairnessAudit()
+        self.data_agent = DataAgent(api_key, self.trace, self.mdp)
         self.llm_agent = LLMAgent(openrouter_key, llm_model, self.trace)
-        self.trace.log("ParentAgent", "init", {"model": llm_model, "weights": weights}, 1.0,
-                       "Sous-agents instanciés, poids BN chargés depuis Learning")
+        self.bn = BayesianNetwork(self.learning.load_cpts())
+        self.expectimax = ExpectimaxDecision()
+        self.trace.log("ParentAgent", "init",
+                       {"policy": self.mdp.policy, "cpts_apprises": bool(self.learning.load_cpts())},
+                       1.0, "MDP résolu par value iteration; BN chargé avec CPT EM si dispo")
+
+    def _signals(self, data):
+        sig = {}
+        bh, ba = data.get("bilan_home"), data.get("bilan_away")
+        if bh and ba:
+            p = poisson_predict(max(bh["goals_for_avg"], .3), max(ba["goals_against_avg"], .3),
+                                max(ba["goals_for_avg"], .3), max(bh["goals_against_avg"], .3))
+            data["poisson"] = p
+            sig["poisson"] = discret_signal(p["1"] - p["2"], 8)
+        ph, pa = data.get("profil_home"), data.get("profil_away")
+        if ph and pa and ph.get("possession_avg") is not None:
+            d = (ph["possession_avg"] - pa["possession_avg"]) / 100.0
+            eff_h = (ph.get("shots_on_target_avg") or 0) / max(ph.get("shots_avg") or 1, 1)
+            eff_a = (pa.get("shots_on_target_avg") or 0) / max(pa.get("shots_avg") or 1, 1)
+            sig["profile"] = discret_signal(d + 0.25 * (eff_h - eff_a), 0.05)
+        h2h = data.get("h2h") or []
+        if h2h:
+            wh = wa = 0
+            for m in h2h:
+                g = m.get("goals") or {}
+                hg, ag = g.get("home") or 0, g.get("away") or 0
+                if hg > ag: wh += 1
+                elif ag > hg: wa += 1
+            sig["h2h"] = discret_signal(wh - wa, 1)
+        inj = data.get("injuries") or []
+        if inj:
+            hid = data.get("_hid"); aid = data.get("_aid")
+            nh = sum(1 for i in inj if (i.get("team") or {}).get("id") == hid)
+            na = sum(1 for i in inj if (i.get("team") or {}).get("id") == aid)
+            sig["injuries"] = discret_signal(na - nh, 1)
+        return sig
 
     def analyze_fixture(self, fixture, bankroll=50000.0):
-        fx = fixture.get("fixture", {})
-        teams = fixture.get("teams", {})
-        league = fixture.get("league", {})
+        fx = fixture.get("fixture", {}); teams = fixture.get("teams", {}); league = fixture.get("league", {})
         fid, lid, season = fx.get("id"), league.get("id"), league.get("season")
-        hid = (teams.get("home") or {}).get("id")
-        aid = (teams.get("away") or {}).get("id")
+        hid = (teams.get("home") or {}).get("id"); aid = (teams.get("away") or {}).get("id")
+        self.trace.log("ParentAgent", "start", {"fixture_id": fid}, 1.0, "Pipeline v13")
 
-        self.trace.log("ParentAgent", "start", {"fixture_id": fid}, 1.0, "Pipeline lancé")
-
-        data = {
-            "bilan_home": self.data_agent.get_team_season_statistics(hid, lid, season) if hid and lid and season else None,
-            "bilan_away": self.data_agent.get_team_season_statistics(aid, lid, season) if aid and lid and season else None,
-            "profil_home": self.data_agent.get_team_profile(hid) if hid else None,
-            "profil_away": self.data_agent.get_team_profile(aid) if aid else None,
-            "h2h": self.data_agent.get_head_to_head(hid, aid) if hid and aid else [],
-            "injuries": self.data_agent.get_injuries(fid) if fid else [],
-        }
+        data = {"_hid": hid, "_aid": aid,
+                "bilan_home": self.data_agent.get_team_season_statistics(hid, lid, season) if hid and lid and season else None,
+                "bilan_away": self.data_agent.get_team_season_statistics(aid, lid, season) if aid and lid and season else None,
+                "profil_home": self.data_agent.get_team_profile(hid, league_id=lid) if hid else None,
+                "profil_away": self.data_agent.get_team_profile(aid, league_id=lid) if aid else None,
+                "injuries": self.data_agent.get_injuries(fid) if fid else []}
+        h2h_list, h2h_status = self.data_agent.get_head_to_head(hid, aid) if hid and aid else ([], "skip")
+        data["h2h"] = h2h_list
 
         odds = {}
         if fid:
@@ -757,47 +723,96 @@ class QuantFootAgent:
                             for v in (bet.get("values") or []):
                                 m = {"Home": "1", "Draw": "N", "Away": "2"}
                                 if v.get("value") in m:
-                                    try:
-                                        odds[m[v["value"]]] = float(v["odd"])
-                                    except (TypeError, ValueError):
-                                        pass
-                            if odds:
-                                break
-                    if odds:
-                        break
-                if odds:
-                    break
+                                    try: odds[m[v["value"]]] = float(v["odd"])
+                                    except (TypeError, ValueError): pass
+                            if odds: break
+                    if odds: break
+                if odds: break
         data["odds"] = odds
 
+        # BN: signaux -> inférence exacte
+        signals = self._signals(data)
+        posterior, outcome = self.bn.infer(signals)
+        self.trace.log("ModelAgent(BN)", "inference",
+                       {"posterior": posterior, "outcome": outcome}, 0.9,
+                       "Élimination de variables sur Strength latent")
+
+        # Logic: cohérence + preuve
+        facts = []
+        margin = None
+        if odds and all(k in odds for k in OUTCOMES):
+            margin = round((sum(1 / odds[k] for k in OUTCOMES) - 1) * 100, 2)
+        best_market, best_odd, best_ev, kelly_full = None, None, 0.0, 0.0
+        for o in OUTCOMES:
+            if o in odds:
+                ev = (outcome[o] / 100.0) * odds[o] - 1
+                if ev > best_ev:
+                    best_ev, best_market, best_odd = ev, o, odds[o]
+        if best_market:
+            b = best_odd - 1; p = outcome[best_market] / 100.0
+            kelly_full = round(max(0.0, (b * p - (1 - p)) / b) * bankroll, 2)
+            facts += ["ev_pos" if best_ev > 0 else "~ev_pos",
+                      "prob_gt_implied" if p > 1 / best_odd else "~prob_gt_implied",
+                      "value_bet" if best_ev > 0 else "~value_bet",
+                      "stake_pos" if kelly_full > 0 else "~stake_pos",
+                      "coherent_probs"]
+        consistent, cons_msg = PropLogic.is_consistent(DOMAIN_KB, facts)
+        proof_msg = None
+        if "stake_pos" in facts:
+            ok, proof_msg = PropLogic.entails(DOMAIN_KB + [tuple([PropLogic.lit(f)]) for f in facts],
+                                              ["prob_gt_implied"])
+        self.trace.log("LogicAgent", "resolution", {"consistent": consistent, "proof": proof_msg},
+                       1.0 if consistent else 0.0, cons_msg)
+
+        # Games: expectimax + maximin
+        decision = {"market": best_market, "odd": best_odd, "kelly_full": kelly_full,
+                    "margin": margin, "expectimax": [], "chosen": None, "maximin": None,
+                    "value_bets": [], "total_exposure": 0.0}
+        if best_market and best_ev > 0:
+            table, best_eu, best_mm = self.expectimax.evaluate(outcome, best_odd, best_market, bankroll, kelly_full)
+            decision["expectimax"] = table
+            decision["chosen"] = best_eu
+            decision["maximin"] = best_mm
+            decision["value_bets"] = [{
+                "outcome": best_market, "model_prob": outcome[best_market],
+                "implied_prob": round(100 / best_odd, 2), "odd": best_odd,
+                "edge": round(outcome[best_market] - 100 / best_odd, 2),
+                "ev": round(best_ev, 4), "stake": best_eu["stake"],
+                "recommendation": "💰 BET" if best_ev > 0.05 else "🤔 CONSIDER"}]
+            decision["total_exposure"] = best_eu["stake"]
+        self.trace.log("DecisionAgent(Games)", "expectimax",
+                       {"chosen": decision["chosen"], "maximin": decision["maximin"]}, 0.95,
+                       "Expectimax utilité log vs maximin pire-cas")
+
+        self.learning.record_prediction(fid, signals, outcome)
+        fair = self.fairness.audit(self.learning._load())
+
         diag = {}
-        for key in ("bilan_home", "bilan_away", "profil_home", "profil_away", "h2h", "injuries", "odds"):
+        for key in ("bilan_home", "bilan_away", "profil_home", "profil_away", "injuries", "odds"):
             v = data.get(key)
             diag[key] = "✅" if v and (not isinstance(v, (list, dict)) or len(v) > 0) else "❌"
-
-        model = self.model_agent.analyze(fixture, data)
-        diag["poisson"] = "✅" if model.get("poisson") else "❌"
-
-        decision = self.decision_agent.evaluate(model["probabilities"], odds, bankroll)
-        self.learning.record_prediction(fid, model["probabilities"], model["sources"])
+        diag["h2h"] = "✅" if h2h_list else ("❌" if str(h2h_status).startswith("error") else "➖")
+        diag["poisson"] = "✅" if data.get("poisson") else "❌"
 
         info = {"home": (teams.get("home") or {}).get("name", "?"),
                 "away": (teams.get("away") or {}).get("name", "?"),
                 "league": league.get("name", "?")}
-        llm_text = self.llm_agent.generate(info, {"model": model, "decision": decision})
+        llm_text = self.llm_agent.generate(info, {"bn": {"posterior": posterior, "outcome": outcome,
+                                                         "signals": signals}, "decision": decision})
 
-        self.trace.log("ParentAgent", "done",
-                       {"fixture_id": fid, "n_value_bets": len(decision["value_bets"])},
-                       1.0, "Pipeline terminé")
-
-        return {"fixture_id": fid,
-                "home": info["home"], "away": info["away"],
-                "league": info["league"], "season": season,
-                "date": fx.get("date", ""),
+        return {"fixture_id": fid, "home": info["home"], "away": info["away"],
+                "league": info["league"], "season": season, "date": fx.get("date", ""),
                 "home_logo": (teams.get("home") or {}).get("logo"),
                 "away_logo": (teams.get("away") or {}).get("logo"),
-                **data, "model": model, "decision": decision,
-                "diag": diag, "llm_analysis": llm_text,
-                "trace": self.trace.last(25)}
+                **{k: v for k, v in data.items() if not k.startswith("_")},
+                "h2h_status": h2h_status,
+                "bn": {"posterior": posterior, "outcome": outcome, "signals": signals,
+                       "reliabilities": self.bn.reliability},
+                "logic": {"consistent": consistent, "msg": cons_msg, "proof": proof_msg},
+                "decision": decision, "fairness": fair,
+                "learning": {"n_completed": self.learning.count_completed(),
+                             "n_pending": len(self.learning.pending()),
+                             "threshold": LEARNING_MIN_SAMPLES},
+                "diag": diag, "llm_analysis": llm_text, "trace": self.trace.last(25)}
 
-    def save_trace(self):
-        return self.trace.save()
+    def save_trace(self): return self.trace.save()
