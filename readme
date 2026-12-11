@@ -1,0 +1,24 @@
+QUANTFOOT - VERSION AVEC SYNCHRONISATION DES RESULTATS
+
+1) Installer Python 3.10 ou plus récent.
+2) Ouvrir un terminal dans le dossier du projet.
+3) Installer les dépendances :
+   python -m pip install -r requirements.txt
+4) Démarrer l'application :
+   python -m streamlit run app.py
+5) Entrer la clé API-Football dans la barre latérale.
+
+APPRENTISSAGE DES RESULTATS
+- Chaque analyse de match enregistre une prédiction (identifiant API, date, signaux, probabilités).
+- La synchronisation recherche les matchs terminés FT, AET ou PEN et récupère le score final.
+- Le résultat 1/N/2 est associé à la prédiction et enregistré dans learning/predictions.json.
+- La case de synchronisation automatique est activée par défaut. Les réponses de résultats sont mises en cache 5 minutes afin de limiter les appels API.
+- Le bouton « Synchroniser maintenant » permet de lancer une vérification manuelle.
+- Lorsque le seuil statistique du modèle est atteint (320 observations terminées pour 32 paramètres libres), un réentraînement EM est lancé automatiquement après l'ajout de nouveaux résultats.
+- Les paramètres entraînés sont enregistrés dans learning/cpts.json.
+
+IMPORTANT
+- L'application doit être ouverte et actualisée pour effectuer la synchronisation automatique. Ce n'est pas un service cloud exécuté en permanence en arrière-plan.
+- Une prédiction doit avoir été enregistrée avant le match pour que le résultat soit associé à cette prédiction.
+- Les résultats dépendent de la disponibilité et de l'exactitude de l'API-Football et de votre quota d'API.
+- Les performances doivent être évaluées sur des données chronologiques indépendantes. Un réentraînement ne garantit pas une amélioration.
