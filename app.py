@@ -30,11 +30,26 @@ st.caption("Analyse statistique du football · réseau bayésien · Poisson · h
 st.info("Outil d'analyse et d'apprentissage. Les probabilités sont des estimations de modèle, pas des certitudes. Aucune recommandation de pari ou de mise.")
 
 st.sidebar.header("Configuration")
+
+
 def read_secret(name, label):
+    """Retourne la clé des secrets, sinon affiche TOUJOURS un champ de saisie."""
+    valeur = ""
     try:
-        return st.secrets.get(name, "")
+        valeur = str(st.secrets.get(name, "") or "").strip()
     except Exception:
-        return st.sidebar.text_input(label, type="password")
+        valeur = ""
+    if valeur:
+        return valeur
+    return st.sidebar.text_input(label, type="password", key=f"saisie_{name}")
+
+
+with st.sidebar.expander("Où mettre les clés"):
+    st.markdown(
+        "**Streamlit Cloud** (permanent) : Manage app → Settings → Secrets, coller :\n\n"
+        "```\nAPI_FOOTBALL_KEY = \"ta_cle\"\nOPENROUTER_API_KEY = \"ta_cle\"\n```\n\n"
+        "**Champ ci-dessous** (temporaire) : valable pour cette session seulement."
+    )
 
 api_key = (read_secret("API_FOOTBALL_KEY", "Clé API-Football") or "").strip()
 llm_key = (read_secret("OPENROUTER_API_KEY", "Clé OpenRouter (facultative)") or "").strip()
